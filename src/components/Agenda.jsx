@@ -2,6 +2,7 @@ import { useState } from "react";
 
 function Agenda({
   reservas,
+  cerrarSesion,
   bloqueos,
   horarios,
   bloquearHorario,
@@ -91,6 +92,10 @@ function Agenda({
 
       <button type="button" onClick={volver} disabled={procesando}>
         Volver
+      </button>
+
+      <button type="button" onClick={cerrarSesion} disabled={procesando}>
+        Cerrar sesión
       </button>
 
       <div>

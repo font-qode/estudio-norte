@@ -1,16 +1,58 @@
-/* global require */
+/* global require, process */
 const express = require("express");
 const cors = require("cors");
 const pool = require("./db");
+const session = require("express-session");
+const PgSession = require("connect-pg-simple")(session);
+const argon2 = require("argon2");
 
 const app = express();
 const PORT = 3000;
 
-// Permite que el frontend local consulte este servidor.
-app.use(cors({ origin: "http://localhost:5173" }));
+// Permite que React envíe la cookie de sesión.
+app.use(cors({
+  origin: "http://localhost:5173",
+  credentials: true,
+}));
+
 
 // Permite recibir cuerpos de solicitudes en formato JSON.
 app.use(express.json());
+
+// Comprueba que la clave de firma esté configurada.
+if (!process.env.SESSION_SECRET) {
+  throw new Error("Falta SESSION_SECRET en el archivo .env.");
+}
+
+// Guarda las sesiones en PostgreSQL.
+app.use(session({
+  store: new PgSession({
+    pool,
+    tableName: "sesiones",
+    createTableIfMissing: true,
+  }),
+  name: "estudio_norte.sid",
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: false, // Configuración para nuestras pruebas locales por HTTP.
+    maxAge: 8 * 60 * 60 * 1000, // Elegimos una duración de 8 horas.
+  },
+}));
+
+// Permite continuar solamente si hay una sesión de administrador.
+function requerirAdministrador(req, res, next) {
+  if (!req.session?.administrador) {
+    return res.status(401).json({
+      mensaje: "Iniciá sesión para acceder.",
+    });
+  }
+
+  next();
+}
 
 // Coordina el guardado de reservas y bloqueos para un mismo horario.
 async function guardarEnHorario(fecha, horario, consulta, valores) {
@@ -153,7 +195,7 @@ app.get("/api/base-de-datos", async (req, res) => {
 });
 
 // Consulta las reservas guardadas y las devuelve como JSON.
-app.get("/api/reservas", async (req, res) => {
+app.get("/api/reservas", requerirAdministrador, async (req, res) => {
   try {
     const resultado = await pool.query(`
       SELECT
@@ -316,7 +358,7 @@ app.delete("/api/reservas/:id", async (req, res) => {
 });
 
 // Consulta los bloqueos guardados en PostgreSQL.
-app.get("/api/bloqueos", async (req, res) => {
+app.get("/api/bloqueos", requerirAdministrador, async (req, res) => {
   try {
     const resultado = await pool.query(`
       SELECT
@@ -338,7 +380,7 @@ app.get("/api/bloqueos", async (req, res) => {
 });
 
 // Guarda un bloqueo comprobando también las reservas existentes.
-app.post("/api/bloqueos", async (req, res) => {
+app.post("/api/bloqueos", requerirAdministrador, async (req, res) => {
   const { fecha, horario } = req.body ?? {};
 
   const horarios = [
@@ -374,7 +416,7 @@ app.post("/api/bloqueos", async (req, res) => {
 });
 
 // Elimina un bloqueo de PostgreSQL.
-app.delete("/api/bloqueos/:id", async (req, res) => {
+app.delete("/api/bloqueos/:id", requerirAdministrador, async (req, res) => {
   const id = Number(req.params.id);
 
   if (!Number.isInteger(id) || id <= 0 || id > 2147483647) {
@@ -398,6 +440,131 @@ app.delete("/api/bloqueos/:id", async (req, res) => {
       mensaje: "No se pudo quitar el bloqueo.",
     });
   }
+});
+
+// Verifica las credenciales e inicia la sesión del administrador.
+app.post("/api/login", async (req, res) => {
+  const { email, password } = req.body ?? {};
+
+  if (
+    typeof email !== "string" ||
+    typeof password !== "string" ||
+    !email.trim() ||
+    !password ||
+    email.trim().length > 254 ||
+    password.length > 1024
+  ) {
+    return res.status(400).json({
+      mensaje: "Ingresá un email y una contraseña válidos.",
+    });
+  }
+
+  try {
+    // Busca el administrador por su email.
+    const resultado = await pool.query(
+      `
+        SELECT id, email, password_hash
+        FROM administradores
+        WHERE email = $1
+      `,
+      [email.trim().toLowerCase()]
+    );
+
+    const administrador = resultado.rows[0];
+
+    if (!administrador) {
+      return res.status(401).json({
+        mensaje: "Email o contraseña incorrectos.",
+      });
+    }
+
+    // Compara la contraseña ingresada con el hash guardado.
+    const passwordCorrecta = await argon2.verify(
+      administrador.password_hash,
+      password
+    );
+
+    if (!passwordCorrecta) {
+      return res.status(401).json({
+        mensaje: "Email o contraseña incorrectos.",
+      });
+    }
+
+    // Genera un nuevo identificador de sesión al iniciar sesión.
+    await new Promise((resolve, reject) => {
+      req.session.regenerate((error) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+
+        resolve();
+      });
+    });
+
+    // Guarda solamente los datos necesarios del administrador.
+    req.session.administrador = {
+      id: administrador.id,
+      email: administrador.email,
+    };
+
+    // Espera a que la sesión quede guardada en PostgreSQL.
+    await new Promise((resolve, reject) => {
+      req.session.save((error) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+
+        resolve();
+      });
+    });
+
+    res.json({
+      mensaje: "Sesión iniciada.",
+      administrador: req.session.administrador,
+    });
+  } catch (error) {
+    console.error("Error al iniciar sesión:", error.message);
+
+    res.status(500).json({
+      mensaje: "No se pudo iniciar sesión.",
+    });
+  }
+});
+
+// Elimina la sesión guardada y la cookie del navegador.
+app.post("/api/logout", (req, res) => {
+  req.session.destroy((error) => {
+    if (error) {
+      console.error("Error al cerrar sesión:", error.message);
+
+      return res.status(500).json({
+        mensaje: "No se pudo cerrar sesión.",
+      });
+    }
+
+    res.clearCookie("estudio_norte.sid", {
+      path: "/",
+      httpOnly: true,
+      sameSite: "lax",
+      secure: false, // Configuración local por HTTP.
+    });
+
+    res.json({
+      mensaje: "Sesión cerrada.",
+    });
+  });
+});
+
+// Permite que React consulte si el navegador tiene una sesión activa.
+app.get("/api/sesion", (req, res) => {
+  // Evita reutilizar una respuesta anterior guardada en caché.
+  res.set("Cache-Control", "no-store");
+
+  res.json({
+    administrador: req.session?.administrador ?? null,
+  });
 });
 
 // Inicia el servidor.
