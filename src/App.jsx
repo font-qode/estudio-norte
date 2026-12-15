@@ -1,5 +1,5 @@
 import "./App.css";
-import { Activity, useState } from "react";
+import { Activity, useEffect, useState } from "react";
 import Agenda from "./components/Agenda";
 import FormularioReserva from "./components/FormularioReserva";
 import TurnoConfirmado from "./components/TurnoConfirmado";
@@ -16,6 +16,8 @@ function App() {
   // Controlan el acceso y la pantalla de login.
   const [administrador, setAdministrador] = useState(null);
   const [mostrarLogin, setMostrarLogin] = useState(false);
+  // Indica si todavía estamos comprobando la sesión.
+const [comprobandoSesion, setComprobandoSesion] = useState(true);
   const [reservas, setReservas] = useState(() => {
     try {
       const contenido = localStorage.getItem("reserva");
@@ -42,6 +44,46 @@ function App() {
 
   // Los bloqueos se cargan desde PostgreSQL al abrir la agenda.
   const [bloqueos, setBloqueos] = useState([]);
+
+  // Recupera la sesión del administrador al iniciar la aplicación.
+useEffect(() => {
+  const controlador = new AbortController();
+
+  async function recuperarSesion() {
+    try {
+      const respuesta = await fetch(
+        "http://localhost:3000/api/sesion",
+        {
+          credentials: "include",
+          signal: controlador.signal,
+        }
+      );
+
+      if (!respuesta.ok) {
+        throw new Error("No se pudo consultar la sesión.");
+      }
+
+      const datos = await respuesta.json();
+
+      if (!controlador.signal.aborted) {
+        setAdministrador(datos.administrador);
+      }
+    } catch (error) {
+      if (!controlador.signal.aborted) {
+        console.error("Error al recuperar la sesión:", error);
+      }
+    } finally {
+      // Termina la espera tanto si la consulta funciona como si falla.
+      if (!controlador.signal.aborted) {
+        setComprobandoSesion(false);
+      }
+    }
+  }
+
+  recuperarSesion();
+
+  return () => controlador.abort();
+}, []);
 
   // Guarda un único bloqueo en PostgreSQL.
   async function bloquearHorario(fecha, horario) {
@@ -219,6 +261,9 @@ function App() {
 
   // Decide si mostrar el login o consultar la agenda.
   function verAgenda() {
+    if (comprobandoSesion) {
+    return;
+  }
     if (!administrador) {
       setMostrarLogin(true);
       return;
@@ -271,6 +316,11 @@ async function cerrarSesion() {
   } catch (error) {
     alert(error.message);
   }
+}
+
+// Espera a comprobar la sesión antes de mostrar las pantallas.
+if (comprobandoSesion) {
+  return <p role="status">Cargando aplicación...</p>;
 }
 
   return (
