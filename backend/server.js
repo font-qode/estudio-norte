@@ -5,6 +5,8 @@ const pool = require("./db");
 const session = require("express-session");
 const PgSession = require("connect-pg-simple")(session);
 const argon2 = require("argon2");
+// Herramientas de Node para generar el código privado y calcular su hash.
+const { randomBytes, createHash } = require("node:crypto");
 
 const app = express();
 const PORT = 3000;
@@ -249,14 +251,22 @@ app.post("/api/reservas", async (req, res) => {
   }
 
     // Usa el control compartido con los bloqueos.
+    // Genera un código privado aleatorio para esta reserva.
+  const token = randomBytes(32).toString("hex");
+
+  // Calcula el hash que guardaremos en PostgreSQL.
+  const tokenHash = createHash("sha256")
+    .update(token)
+    .digest("hex");
+
   const resultado = await guardarEnHorario(
     fecha,
     horario,
     `
       INSERT INTO reservas (
-        servicio, fecha, horario, nombre, telefono
+        servicio, fecha, horario, nombre, telefono, token_hash
       )
-      VALUES ($1, $2::date, $3::time, $4, $5)
+      VALUES ($1, $2::date, $3::time, $4, $5, $6)
       RETURNING
         id,
         servicio,
@@ -265,8 +275,25 @@ app.post("/api/reservas", async (req, res) => {
         nombre,
         telefono
     `,
-    [servicio, fecha, horario, nombre.trim(), telefono.trim()]
+    [
+      servicio,
+      fecha,
+      horario,
+      nombre.trim(),
+      telefono.trim(),
+      tokenHash,
+    ]
   );
+
+  // Entrega el código privado al cliente cuando se crea el turno.
+  if (resultado.estado === 201) {
+    res.set("Cache-Control", "no-store");
+
+    return res.status(201).json({
+      ...resultado.datos,
+      token,
+    });
+  }
 
   res.status(resultado.estado).json(resultado.datos);
 });
@@ -322,25 +349,43 @@ app.get("/api/horarios-ocupados", async (req, res) => {
 });
 
 // Elimina una reserva usando su identificador.
+// Cancela una reserva solamente si el código privado coincide.
 app.delete("/api/reservas/:id", async (req, res) => {
-  const id = Number(req.params.id);
+  res.set("Cache-Control", "no-store");
 
-  // Verifica que el identificador sea un entero positivo válido.
+  const id = Number(req.params.id);
+  const { token } = req.body ?? {};
+
   if (!Number.isInteger(id) || id <= 0 || id > 2147483647) {
     return res.status(400).json({
       mensaje: "El identificador de la reserva no es válido.",
     });
   }
 
+  if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
+    return res.status(400).json({
+      mensaje: "Necesitás el enlace privado para cancelar este turno.",
+    });
+  }
+
+  const tokenHash = createHash("sha256")
+    .update(token)
+    .digest("hex");
+
   try {
+    // Comprueba el identificador y el hash en la misma operación.
     const resultado = await pool.query(
-      "DELETE FROM reservas WHERE id = $1 RETURNING id",
-      [id]
+      `
+        DELETE FROM reservas
+        WHERE id = $1 AND token_hash = $2
+        RETURNING id
+      `,
+      [id, tokenHash]
     );
 
     if (resultado.rows.length === 0) {
       return res.status(404).json({
-        mensaje: "La reserva ya no existe.",
+        mensaje: "La reserva no existe o el código privado no es válido.",
       });
     }
 
@@ -565,6 +610,56 @@ app.get("/api/sesion", (req, res) => {
   res.json({
     administrador: req.session?.administrador ?? null,
   });
+});
+
+// Consulta una reserva mediante el código privado enviado por React.
+app.post("/api/reservas/consultar", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+
+  const { token } = req.body ?? {};
+
+  // Los códigos generados tienen 64 caracteres hexadecimales.
+  if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
+    return res.status(400).json({
+      mensaje: "El enlace de la reserva no es válido.",
+    });
+  }
+
+  // Calcula el mismo hash que guardamos al crear el turno.
+  const tokenHash = createHash("sha256")
+    .update(token)
+    .digest("hex");
+
+  try {
+    const resultado = await pool.query(
+      `
+        SELECT
+          id,
+          servicio,
+          TO_CHAR(fecha, 'YYYY-MM-DD') AS fecha,
+          TO_CHAR(horario, 'HH24:MI') AS horario,
+          nombre,
+          telefono
+        FROM reservas
+        WHERE token_hash = $1
+      `,
+      [tokenHash]
+    );
+
+    if (resultado.rows.length === 0) {
+      return res.status(404).json({
+        mensaje: "La reserva no existe o el enlace ya no está disponible.",
+      });
+    }
+
+    res.json(resultado.rows[0]);
+  } catch (error) {
+    console.error("Error al consultar la reserva:", error.message);
+
+    res.status(500).json({
+      mensaje: "No se pudo consultar la reserva.",
+    });
+  }
 });
 
 // Inicia el servidor.

@@ -16,31 +16,16 @@ function App() {
   // Controlan el acceso y la pantalla de login.
   const [administrador, setAdministrador] = useState(null);
   const [mostrarLogin, setMostrarLogin] = useState(false);
+  // Controla la consulta del turno desde su enlace.
+const [consultaTurno, setConsultaTurno] = useState({
+  cargando: false,
+  error: "",
+});
   // Indica si todavía estamos comprobando la sesión.
 const [comprobandoSesion, setComprobandoSesion] = useState(true);
-  const [reservas, setReservas] = useState(() => {
-    try {
-      const contenido = localStorage.getItem("reserva");
-      const datos = contenido ? JSON.parse(contenido) : null;
 
-      if (!datos) {
-        return [];
-      }
-
-      if (Array.isArray(datos)) {
-        return datos;
-      }
-
-      // Conserva la reserva guardada con la versión anterior.
-      return [{ ...datos, id: "reserva-anterior" }];
-    } catch {
-      return [];
-    }
-  });
-
-  const [reserva, setReserva] = useState(
-    () => reservas[reservas.length - 1] ?? null,
-  );
+  // El turno se obtiene al reservar o al abrir su enlace privado.
+const [reserva, setReserva] = useState(null);
 
   // Los bloqueos se cargan desde PostgreSQL al abrir la agenda.
   const [bloqueos, setBloqueos] = useState([]);
@@ -81,6 +66,60 @@ useEffect(() => {
   }
 
   recuperarSesion();
+
+  return () => controlador.abort();
+}, []);
+
+// Lee el código del enlace al abrir la página.
+useEffect(() => {
+  const parametros = new URLSearchParams(window.location.hash.slice(1));
+  const token = parametros.get("reserva");
+
+  if (token === null) {
+    return;
+  }
+
+  const controlador = new AbortController();
+
+  async function recuperarTurno() {
+    setConsultaTurno({ cargando: true, error: "" });
+
+    try {
+      const respuesta = await fetch(
+        "http://localhost:3000/api/reservas/consultar",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+          signal: controlador.signal,
+        }
+      );
+
+      const datos = await respuesta.json();
+
+      if (!respuesta.ok) {
+        throw new Error(datos.mensaje || "No se pudo recuperar el turno.");
+      }
+
+      if (controlador.signal.aborted) {
+        return;
+      }
+
+      // Conserva el código para mostrar el enlace y usarlo al cancelar.
+      setReserva({ ...datos, token });
+      setReservaCancelada(false);
+      setConsultaTurno({ cargando: false, error: "" });
+    } catch (error) {
+      if (!controlador.signal.aborted) {
+        setConsultaTurno({
+          cargando: false,
+          error: error.message,
+        });
+      }
+    }
+  }
+
+  recuperarTurno();
 
   return () => controlador.abort();
 }, []);
@@ -156,7 +195,6 @@ useEffect(() => {
       }
 
       // Usa la reserva que devuelve PostgreSQL, incluido su id.
-      setReservas((anteriores) => [...anteriores, datos]);
       setReserva(datos);
       setReservaCancelada(false);
 
@@ -168,50 +206,67 @@ useEffect(() => {
     }
   }
 
-  // Solicita al backend que elimine el turno de PostgreSQL.
-  async function cancelarReserva() {
-    if (!reserva) {
-      return;
-    }
-
-    const id = reserva.id;
-
-    try {
-      const respuesta = await fetch(
-        `http://localhost:3000/api/reservas/${id}`,
-        {
-          method: "DELETE",
-        },
-      );
-
-      const datos = await respuesta.json();
-
-      // Si ya no existe, también podemos mostrarla como cancelada.
-      if (!respuesta.ok && respuesta.status !== 404) {
-        throw new Error(datos.mensaje || "No se pudo cancelar el turno.");
-      }
-
-      // Actualiza las listas de React después de la respuesta del servidor.
-      setReservas((anteriores) =>
-        anteriores.filter((turno) => turno.id !== id),
-      );
-
-      setReservasAgenda((anteriores) =>
-        anteriores.filter((turno) => turno.id !== id),
-      );
-
-      setReserva(null);
-      setReservaCancelada(true);
-    } catch (error) {
-      console.error("Error al cancelar el turno:", error);
-      alert(error.message);
-    }
+async function cancelarReserva() {
+  if (!reserva) {
+    return;
   }
+
+  if (!reserva.token) {
+    alert("Abrí el enlace privado del turno para poder cancelarlo.");
+    return;
+  }
+
+  const { id, token } = reserva;
+
+  try {
+    const respuesta = await fetch(
+      `http://localhost:3000/api/reservas/${id}`,
+      {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+
+        // Envía el código privado para autorizar la cancelación.
+        body: JSON.stringify({ token }),
+      }
+    );
+
+    const datos = await respuesta.json();
+
+    // Un código incorrecto también puede producir un 404.
+    if (!respuesta.ok) {
+      throw new Error(datos.mensaje || "No se pudo cancelar el turno.");
+    }
+
+    setReservasAgenda((anteriores) =>
+      anteriores.filter((turno) => turno.id !== id)
+    );
+
+    // Quita el enlace del turno que acabamos de cancelar.
+    window.history.replaceState(
+      null,
+      "",
+      window.location.pathname + window.location.search
+    );
+
+    setReserva(null);
+    setReservaCancelada(true);
+  } catch (error) {
+    console.error("Error al cancelar el turno:", error);
+    alert(error.message);
+  }
+}
 
   function volverAReservar() {
-    setReserva(null);
-    setReservaCancelada(false);
-  }
+  // Quita el código del turno anterior de la dirección.
+  window.history.replaceState(
+    null,
+    "",
+    window.location.pathname + window.location.search
+  );
+
+  setReserva(null);
+  setReservaCancelada(false);
+}
 
   // Consulta las reservas al backend antes de abrir la agenda.
   // Consulta reservas y bloqueos antes de abrir la agenda.
@@ -321,6 +376,42 @@ async function cerrarSesion() {
 // Espera a comprobar la sesión antes de mostrar las pantallas.
 if (comprobandoSesion) {
   return <p role="status">Cargando aplicación...</p>;
+}
+
+if (consultaTurno.cargando) {
+  return <p role="status">Buscando tu turno...</p>;
+}
+
+if (consultaTurno.error) {
+  return (
+    <main>
+      <h1>No pudimos recuperar tu turno</h1>
+
+      <p role="alert">{consultaTurno.error}</p>
+
+      <button type="button" onClick={() => window.location.reload()}>
+        Reintentar
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          // Limpia el enlace y permite empezar otra reserva.
+          window.history.replaceState(
+            null,
+            "",
+            window.location.pathname + window.location.search
+          );
+
+          setConsultaTurno({ cargando: false, error: "" });
+          setReserva(null);
+          setReservaCancelada(false);
+        }}
+      >
+        Ir a reservas
+      </button>
+    </main>
+  );
 }
 
   return (

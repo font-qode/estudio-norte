@@ -8,9 +8,31 @@ export default function TurnoConfirmado({
 }) {
   const [mostrarConfirmacion, setMostrarConfirmacion] = useState(false);
 
+  // Muestra el resultado de intentar copiar el enlace.
+  const [mensajeCopia, setMensajeCopia] = useState("");
+
+  // Construye el enlace usando el código privado recibido del backend.
+  // El fragmento # permite que React lo lea al abrir la página.
+  const enlacePrivado = reserva.token
+    ? `${window.location.origin}/#reserva=${encodeURIComponent(reserva.token)}`
+    : "";
+
+  // Copia el enlace. Si falla, permite copiarlo desde el campo de texto.
+  async function copiarEnlace() {
+    try {
+      await navigator.clipboard.writeText(enlacePrivado);
+      setMensajeCopia("Enlace copiado.");
+    } catch {
+      setMensajeCopia(
+        "No se pudo copiar automáticamente. Seleccioná el enlace y copialo."
+      );
+    }
+  }
+
   return (
     <main>
       <h1>¡Turno confirmado!</h1>
+
       <button type="button" onClick={verAgenda}>
         Ver agenda del negocio
       </button>
@@ -21,9 +43,40 @@ export default function TurnoConfirmado({
       <p>Horario: {reserva.horario}</p>
       <p>Teléfono: {reserva.telefono}</p>
 
-      <button type="button" onClick={() => setMostrarConfirmacion(true)}>
+      {/* Las reservas nuevas incluyen un código privado. */}
+      {enlacePrivado && (
+        <section aria-labelledby="titulo-enlace">
+          <h2 id="titulo-enlace">Enlace de tu turno</h2>
+
+          <p>
+            Guardá este enlace. Quien lo tenga podrá acceder a tu reserva.
+          </p>
+
+          <label htmlFor="enlace-reserva">Tu enlace privado</label>
+
+          <input
+            id="enlace-reserva"
+            type="text"
+            value={enlacePrivado}
+            readOnly
+            onFocus={(event) => event.target.select()}
+          />
+
+          <button type="button" onClick={copiarEnlace}>
+            Copiar enlace
+          </button>
+
+          <p role="status">{mensajeCopia}</p>
+        </section>
+      )}
+
+      <button
+        type="button"
+        onClick={() => setMostrarConfirmacion(true)}
+      >
         Cancelar turno
       </button>
+
       {mostrarConfirmacion && (
         <section role="region" aria-labelledby="titulo-cancelacion">
           <h2 id="titulo-cancelacion">¿Querés cancelar tu turno?</h2>
@@ -37,11 +90,15 @@ export default function TurnoConfirmado({
             Sí, cancelar turno
           </button>
 
-          <button type="button" onClick={() => setMostrarConfirmacion(false)}>
+          <button
+            type="button"
+            onClick={() => setMostrarConfirmacion(false)}
+          >
             Conservar turno
           </button>
         </section>
       )}
+
       <button type="button" onClick={volverAReservar}>
         Reservar otro turno
       </button>
